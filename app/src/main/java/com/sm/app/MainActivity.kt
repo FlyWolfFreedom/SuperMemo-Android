@@ -26,6 +26,8 @@ data class SmElement(val id: Long, val type: String, val content: String,
     val intervalDays: Int = 0, val easeFactor: Double = 2.5,
     val nextReviewTime: Long = System.currentTimeMillis(), val parentId: Long? = null)
 
+
+
 class MainActivity : ComponentActivity() {
     private var sharedText by mutableStateOf("")
     private fun receive(i: Intent?) {
