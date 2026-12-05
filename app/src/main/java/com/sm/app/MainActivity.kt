@@ -23,17 +23,16 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-// 完整元素模型：包含 SM-2 间隔重复算法核心参数
 data class SmElement(
     val id: Long = System.currentTimeMillis(),
-    val type: String, // "TOPIC" 或 "ITEM"
+    val type: String,
     val content: String,
     val answer: String = "",
     val priority: Int = 50,
-    val repetitions: Int = 0,      // 连续成功复习次数
-    val intervalDays: Int = 0,     // 当前间隔天数
-    val easeFactor: Double = 2.5,  // 记忆难度因子 (SM-2 默认 2.5)
-    val nextReviewTime: Long = System.currentTimeMillis() // 下次到期时间戳
+    val repetitions: Int = 0,
+    val intervalDays: Int = 0,
+    val easeFactor: Double = 2.5,
+    val nextReviewTime: Long = System.currentTimeMillis()
 )
 
 class MainActivity : ComponentActivity() {
@@ -54,7 +53,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-// 本地 JSON 存储工具类（无需额外引入第三方库）
 object StorageHelper {
     private const val FILE_NAME = "supermemo_elements.json"
 
@@ -106,16 +104,14 @@ object StorageHelper {
     }
 }
 
-// SM-2 间隔重复算法核心计算
 fun calculateSm2(item: SmElement, quality: Int): SmElement {
-    // quality: 1=重来(忘记), 3=困难, 4=良好, 5=简单
     var reps = item.repetitions
     var interval = item.intervalDays
     var ef = item.easeFactor
 
     if (quality < 3) {
         reps = 0
-        interval = 0 // 当天重新复习
+        interval = 0
     } else {
         interval = when (reps) {
             0 -> 1
@@ -142,7 +138,7 @@ fun SuperMemoApp(initialSharedText: String?) {
     val context = LocalContext.current
     var inputText by remember { mutableStateOf(initialSharedText ?: "") }
     var selectedTopic by remember { mutableStateOf<SmElement?>(null) }
-    var filterMode by remember { mutableStateOf("DUE") } // "DUE"(待学习/到期) 或 "ALL"(全部)
+    var filterMode by remember { mutableStateOf("DUE") }
 
     val queue = remember {
         mutableStateListOf<SmElement>().apply {
@@ -171,7 +167,6 @@ fun SuperMemoApp(initialSharedText: String?) {
         }
     }
 
-    // 每次数据变化自动保存到本地并按到期时间和优先级排序
     fun syncAndSave() {
         val sorted = queue.sortedWith(
             compareBy<SmElement> { it.nextReviewTime > System.currentTimeMillis() }
@@ -204,7 +199,6 @@ fun SuperMemoApp(initialSharedText: String?) {
         }
     ) { padding ->
         Column(modifier = Modifier.padding(padding).padding(16.dp)) {
-            // 1. 快速导入与快捷挖空区
             OutlinedTextField(
                 value = inputText,
                 onValueChange = { inputText = it },
@@ -250,10 +244,9 @@ fun SuperMemoApp(initialSharedText: String?) {
             )
             Spacer(modifier = Modifier.height(8.dp))
 
-            // 2. 学习队列列表
             if (displayList.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("🎉 今日学习队列已清空！可以导入新文章或切换查看全部。", color = MaterialTheme.colorScheme.outline)
+                    Text("今日学习队列已清空！可以导入新文章或切换查看全部。", color = MaterialTheme.colorScheme.outline)
                 }
             } else {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -267,3 +260,10 @@ fun SuperMemoApp(initialSharedText: String?) {
                                     if (item.type == "TOPIC") {
                                         selectedTopic = item
                                     } else {
+                                        showAnswer = !showAnswer
+                                    }
+                                }
+                        ) {
+                            Column(modifier = Modifier.padding(14.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
