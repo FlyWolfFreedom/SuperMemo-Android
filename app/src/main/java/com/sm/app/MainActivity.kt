@@ -96,3 +96,382 @@ fun SuperMemoApp(initial: List<SmElement>, incoming: String, consumed: () -> Uni
         else matches.mapIndexed { i,m -> SmElement(id+i,"ITEM",s.replaceRange(m.range,"[...] ").replace("{{","").replace("}}",""),m.groupValues[1],85,parentId=parent) }
         return commit(data+cards)
     }
+    
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    var editing by remember { mutableStateOf<SmElement?>(null) }
+    var deleting by remember { mutableStateOf<SmElement?>(null) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            now = System.currentTimeMillis()
+            kotlinx.coroutines.delay(1000L)
+        }
+    }
+
+    val visible = data.filter {
+        (all || it.nextReviewTime <= now) &&
+        (search.isBlank() ||
+            it.content.contains(search, true) ||
+            it.answer.contains(search, true))
+    }.sortedWith(
+        compareByDescending<SmElement> { it.priority }
+            .thenBy { it.nextReviewTime }
+    )
+
+    val current = data.firstOrNull { it.id == selected }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("SuperMemo 渐进学习") },
+                actions = {
+                    TextButton(onClick = { all = !all }) {
+                        Text(if (all) "今日到期" else "全部知识")
+                    }
+                }
+            )
+        }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                "待学习：${data.count { it.nextReviewTime <= now }}  全部：${data.size}"
+            )
+
+            OutlinedTextField(
+                value = input,
+                onValueChange = { input = it },
+                label = { Text("输入文章或使用 {{关键词}} 挖空") },
+                modifier = Modifier.fillMaxWidth(),
+                maxLines = 4
+            )
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        if (input.isNotBlank()) {
+                            if (commit(data + SmElement(
+                                nextId(), "TOPIC", input.trim()
+                            ))) input = ""
+                        }
+                    }
+                ) {
+                    Text("导入文章")
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        if (input.isNotBlank() && addCards(input)) {
+                            input = ""
+                        }
+                    }
+                ) {
+                    Text("挖空制卡")
+                }
+            }
+
+            OutlinedTextField(
+                value = search,
+                onValueChange = { search = it },
+                label = { Text("搜索知识库") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+
+            if (error.isNotBlank()) {
+                Text(error, color = MaterialTheme.colorScheme.error)
+            }
+
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(visible, key = { it.id }) { item ->
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                if (item.type == "ITEM") "记忆卡片"
+                                else "阅读文章"
+                            )
+
+                            Text(
+                                "优先级：${item.priority} · 复习次数：${item.repetitions}",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+
+                            Text(item.content, maxLines = 5)
+
+                            Row {
+                                TextButton(
+                                    onClick = { selected = item.id }
+                                ) {
+                                    Text("学习")
+                                }
+
+                                TextButton(
+                                    onClick = { editing = item }
+                                ) {
+                                    Text("编辑")
+                                }
+
+                                TextButton(
+                                    onClick = {
+                                        clipboard.setText(
+                                            AnnotatedString(
+                                                item.content + "\n" + item.answer
+                                            )
+                                        )
+                                    }
+                                ) {
+                                    Text("复制")
+                                }
+
+                                TextButton(
+                                    onClick = { deleting = item }
+                                ) {
+                                    Text("删除")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (current != null) {
+        var showAnswer by remember(current.id) {
+            mutableStateOf(false)
+        }
+        var extract by remember(current.id) {
+            mutableStateOf("")
+        }
+
+        AlertDialog(
+            onDismissRequest = { selected = null },
+            title = {
+                Text(
+                    if (current.type == "ITEM") "记忆复习"
+                    else "渐进阅读"
+                )
+            },
+            text = {
+                LazyColumn(
+                    modifier = Modifier.heightIn(max = 450.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    item {
+                        SelectionContainer {
+                            Text(current.content)
+                        }
+                    }
+
+                    if (current.type == "ITEM") {
+                        item {
+                            Button(onClick = { showAnswer = true }) {
+                                Text("显示答案")
+                            }
+                        }
+
+                        if (showAnswer) {
+                            item {
+                                SelectionContainer {
+                                    Text("答案：${current.answer}")
+                                }
+                            }
+
+                            items((0..5).toList()) { score ->
+                                OutlinedButton(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    onClick = {
+                                        if (update(review(current, score))) {
+                                            selected = null
+                                        }
+                                    }
+                                ) {
+                                    Text(
+                                        when (score) {
+                                            0 -> "0 - 完全忘记"
+                                            1 -> "1 - 不认识"
+                                            2 -> "2 - 想不起来"
+                                            3 -> "3 - 勉强记住"
+                                            4 -> "4 - 基本记住"
+                                            else -> "5 - 完全记住"
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        item {
+                            OutlinedTextField(
+                                value = extract,
+                                onValueChange = { extract = it },
+                                label = { Text("粘贴摘录或挖空内容") },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+
+                        item {
+                            Button(
+                                onClick = {
+                                    if (extract.isNotBlank()) {
+                                        val child = SmElement(
+                                            nextId(),
+                                            "TOPIC",
+                                            extract.trim(),
+                                            priority = current.priority,
+                                            parentId = current.id
+                                        )
+                                        if (commit(data + child)) extract = ""
+                                    }
+                                }
+                            ) {
+                                Text("保存摘录")
+                            }
+                        }
+
+                        item {
+                            OutlinedButton(
+                                onClick = {
+                                    if (extract.isNotBlank() &&
+                                        addCards(extract, current.id)
+                                    ) extract = ""
+                                }
+                            ) {
+                                Text("摘录制卡")
+                            }
+                        }
+
+                        item {
+                            Button(
+                                onClick = {
+                                    if (update(current.copy(
+                                        nextReviewTime =
+                                            System.currentTimeMillis() +
+                                            86400000L
+                                    ))) selected = null
+                                }
+                            ) {
+                                Text("明天继续阅读")
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { selected = null }) {
+                    Text("关闭")
+                }
+            }
+        )
+    }
+
+    editing?.let { original ->
+        var content by remember(original.id) {
+            mutableStateOf(original.content)
+        }
+        var answer by remember(original.id) {
+            mutableStateOf(original.answer)
+        }
+        var priority by remember(original.id) {
+            mutableStateOf(original.priority.toFloat())
+        }
+
+        AlertDialog(
+            onDismissRequest = { editing = null },
+            title = { Text("编辑知识") },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = content,
+                        onValueChange = { content = it },
+                        label = { Text("内容") },
+                        maxLines = 5
+                    )
+
+                    if (original.type == "ITEM") {
+                        OutlinedTextField(
+                            value = answer,
+                            onValueChange = { answer = it },
+                            label = { Text("答案") },
+                            maxLines = 4
+                        )
+                    }
+
+                    Text("优先级：${priority.roundToInt()}")
+
+                    Slider(
+                        value = priority,
+                        onValueChange = { priority = it },
+                        valueRange = 0f..100f
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (content.isNotBlank() &&
+                            update(original.copy(
+                                content = content,
+                                answer = answer,
+                                priority = priority.roundToInt()
+                            ))
+                        ) editing = null
+                    }
+                ) {
+                    Text("保存")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editing = null }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+
+    deleting?.let { item ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text("确认删除") },
+            text = { Text("确定删除这条知识吗？其关联摘录将保留。") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val remaining = data
+                            .filterNot { it.id == item.id }
+                            .map {
+                                if (it.parentId == item.id)
+                                    it.copy(parentId = null)
+                                else it
+                            }
+                        if (commit(remaining)) deleting = null
+                    }
+                ) {
+                    Text("删除")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleting = null }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+}
+
+// END OF MainActivity.kt
+
