@@ -41,7 +41,10 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.exp
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
@@ -178,6 +181,9 @@ fun SuperMemoApp(state: StoreData, incoming: String, consumed: () -> Unit,
                     }
                     if (notice.isNotBlank()) Text(notice, style = MaterialTheme.typography.labelSmall)
                     if (current.type == "ITEM") {
+                        Text(if (state.schedulerSettings.algorithmId == "FSRS-6")
+                            "FSRS-6 · 目标记住率 ${(state.schedulerSettings.desiredRetention * 100).roundToInt()}%"
+                            else "SM-2 · 六级评分", style = MaterialTheme.typography.labelMedium)
                         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                             SelectionContainer { Text(current.content, style = MaterialTheme.typography.headlineSmall) }
                             if (reveal) { HorizontalDivider(); SelectionContainer { Text(current.answer, style = MaterialTheme.typography.titleLarge) } }
@@ -185,11 +191,13 @@ fun SuperMemoApp(state: StoreData, incoming: String, consumed: () -> Unit,
                         if (!reveal) Button(onClick = { reveal = true }, modifier = Modifier.fillMaxWidth()) { Text("显示答案") }
                         else {
                             Text("选择记忆程度 · 下次复习间隔")
-                            ScoreButtons(current, !submitted) { q ->
+                            if (state.schedulerSettings.algorithmId == "FSRS-6") Text("想不起来选“忘记”；想起来但吃力选“困难”。", style = MaterialTheme.typography.labelSmall)
+                            if (state.schedulerSettings.algorithmId == "FSRS-6" && current.lastReviewAt != null && now < current.lastReviewAt) Text("设备时间早于上次复习，请校准手机时间后评分。")
+                            ScoreButtons(state, current, !submitted) { q ->
                                 if (!submitted) {
                                     submitted = true
                                     val at = System.currentTimeMillis()
-                                    if (commit { latest -> recordReview(latest, current.id, q, at, SystemClock.elapsedRealtime() - startedAt) }) {
+                                    if (commit { latest -> recordScheduledReview(latest, current.id, q, at, SystemClock.elapsedRealtime() - startedAt) }) {
                                         completed++
                                         opened = due.firstOrNull { it.id != current.id }?.id
                                         tab = 3
@@ -256,9 +264,11 @@ fun SuperMemoApp(state: StoreData, incoming: String, consumed: () -> Unit,
                     }
                 }
                 else -> Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("SuperMemo 2.2 · 本地知识统计", style = MaterialTheme.typography.titleLarge)
+                    Text("SuperMemo 2.3 · FSRS 引擎", style = MaterialTheme.typography.titleLarge)
                     Text("文章及摘录：${data.count { it.type == "TOPIC" }} · 卡片：${data.count { it.type == "ITEM" }} · 文件夹：${data.count { it.type == "FOLDER" }}")
-                    Text("算法：SM-2 · 六级评分 · 忘记后10分钟重学")
+                    SchedulerControls(state.schedulerSettings) { algorithm, retention ->
+                        commit { latest -> changeScheduler(latest, algorithm, retention) }
+                    }
                     Text("真实复习事件：${state.reviewEvents.size} 次\n开始记录：${formatTime(state.historyStartedAt)}\n升级前的逐次复习历史未知，不会补造。")
                     OutlinedButton(onClick = { showHistory = true }) { Text("查看完整复习历史") }
                     HorizontalDivider()
@@ -375,9 +385,17 @@ private fun HistoryView(state: StoreData) {
                 val card = state.elements.firstOrNull { it.id == event.cardId }
                 Text(event.cardContent, maxLines = 2, style = MaterialTheme.typography.titleSmall)
                 if (card == null) Text("原卡片已删除 · 历史保留", style = MaterialTheme.typography.labelSmall)
-                Text("${formatTime(event.reviewedAt)} · 评分 ${event.quality}/5")
+                Text("${formatTime(event.reviewedAt)} · " + if (event.ratingScale == "FSRS-1-4")
+                    "FSRS：${listOf("忘记", "困难", "良好", "轻松")[event.rawRating - 1]}（${event.rawRating}/4）"
+                    else "SM-2 评分 ${event.rawRating}/5")
                 Text("间隔 ${event.before.intervalDays} → ${event.after.intervalDays} 天；重复 ${event.before.repetitions} → ${event.after.repetitions}")
-                Text("难度系数 ${event.before.easeFactor} → ${event.after.easeFactor}")
+                if (event.ratingScale == "SM2-0-5") Text("SM-2 难度系数 ${event.before.easeFactor} → ${event.after.easeFactor}")
+                else {
+                    Text("FSRS 目标记住率：${((event.requestedRetention ?: 0.9) * 100).roundToInt()}%")
+                    var details by remember { mutableStateOf(false) }
+                    TextButton(onClick = { details = !details }) { Text(if (details) "收起记忆状态" else "查看评分前后记忆状态") }
+                    if (details) SelectionContainer { Text("评分前：${memorySummary(event.algorithmStateBefore)}\n评分后：${memorySummary(event.algorithmStateAfter)}\n${when(event.initialization) { "new-card" -> "从本次新卡评分建立状态"; "legacy-reviewed" -> "从本次评分建立旧卡状态，未推算过去记录"; "algorithm-switch" -> "切换后从本次评分重新建立状态"; else -> "继续使用已有 FSRS 状态" }}", style = MaterialTheme.typography.bodySmall) }
+                }
                 Text("下次复习：${formatTime(event.after.nextReviewTime)}")
                 Text("实际距上次：${event.elapsedMs?.let { "${it / 1000} 秒" } ?: "未知"} · 打开至评分：${event.durationMs?.let { "${it / 1000} 秒" } ?: "未知"}")
                 Text("${event.algorithmId} / ${event.algorithmVersion}\n事件 ${event.eventId}", style = MaterialTheme.typography.labelSmall)
@@ -428,7 +446,7 @@ private fun BackupTools(repository: SuperMemoRepository, data: StoreData?, resto
     Button(enabled = !busy && data != null, onClick = {
         try {
             exportText = StoreCodec.backup(data!!)
-            exportLauncher.launch("SuperMemo-2.2-${System.currentTimeMillis()}.json")
+            exportLauncher.launch("SuperMemo-2.3-FSRS6-${System.currentTimeMillis()}.json")
         } catch (e: Exception) { message = "无法生成备份：${e.message}" }
     }, modifier = Modifier.fillMaxWidth()) { Text("导出完整备份") }
     OutlinedButton(enabled = !busy, onClick = { importLauncher.launch(arrayOf("application/json", "text/*", "application/octet-stream")) }, modifier = Modifier.fillMaxWidth()) { Text("从文件恢复") }
@@ -484,16 +502,54 @@ private fun EntryRow(e: SmElement, reading: ReadingState?, open: () -> Unit, edi
 }
 
 @Composable
-private fun ScoreButtons(e: SmElement, enabled: Boolean, score: (Int) -> Unit) {
-    val labels = listOf("完全忘记", "错误", "困难", "勉强正确", "正确", "轻松正确")
+private fun ScoreButtons(state: StoreData, e: SmElement, enabled: Boolean, score: (Int) -> Unit) {
+    val fsrs = state.schedulerSettings.algorithmId == "FSRS-6"
+    val labels = if (fsrs) listOf("忘记", "困难", "良好", "轻松") else listOf("完全忘记", "错误", "困难", "勉强正确", "正确", "轻松正确")
+    val columns = if (fsrs) 2 else 3
+    val at = System.currentTimeMillis()
     for (row in 0..1) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        for (q in row * 3..row * 3 + 2) {
-            val preview = runCatching { review(e, q) }.getOrNull()
+        for (index in row * columns until (row + 1) * columns) {
+            val q = if (fsrs) index + 1 else index
+            val preview = runCatching { schedulePreview(state, e.id, q, at) }.getOrNull()
             OutlinedButton(enabled = enabled && preview != null, onClick = { score(q) }, modifier = Modifier.weight(1f), contentPadding = PaddingValues(4.dp)) {
-                Column { Text(labels[q], style = MaterialTheme.typography.labelSmall); Text(if (preview == null) "数值超限" else if (q < 3) "10分钟" else "${preview.intervalDays}天", style = MaterialTheme.typography.labelSmall) }
+                Column { Text(labels[index], style = MaterialTheme.typography.labelSmall); Text(if (preview == null) "无法排期" else intervalLabel(preview.nextReviewTime - at), style = MaterialTheme.typography.labelSmall) }
             }
         }
     }
+}
+
+private fun intervalLabel(milliseconds: Long): String = when {
+    milliseconds < 60000L -> "${max(1L, (milliseconds + 999) / 1000)}秒"
+    milliseconds < 3600000L -> if (milliseconds % 60000L == 0L) "${milliseconds / 60000}分钟" else "约${(milliseconds + 59999) / 60000}分钟"
+    milliseconds < 86400000L -> "约${(milliseconds + 3599999) / 3600000}小时"
+    else -> "${milliseconds / 86400000}天"
+}
+
+private fun memorySummary(encoded: String?): String {
+    if (encoded == null) return "尚未建立 FSRS 状态"
+    val memory = decodeFsrsState(encoded)
+    val phase = when (memory.phase) { FsrsPhase.LEARNING -> "学习中"; FsrsPhase.REVIEW -> "长期复习"; FsrsPhase.RELEARNING -> "重新学习" }
+    return String.format(Locale.getDefault(), "稳定性 %.2f 天 · 难度 %.2f / 10 · %s", memory.stability, memory.difficulty, phase)
+}
+
+@Composable
+private fun SchedulerControls(settings: SchedulerSettings, change: (String, Double) -> Boolean) {
+    Text("当前算法：${settings.algorithmId}", style = MaterialTheme.typography.titleMedium)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        listOf("FSRS-6", "SM-2").forEach { algorithm ->
+            FilterChip(selected = settings.algorithmId == algorithm, onClick = { change(algorithm, settings.desiredRetention) }, label = { Text(algorithm) })
+        }
+    }
+    if (settings.algorithmId == "FSRS-6") {
+        Text("目标记住率 ${(settings.desiredRetention * 100).roundToInt()}%（模型目标）")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(0.85, 0.90, 0.95).forEach { retention ->
+                FilterChip(selected = kotlin.math.abs(settings.desiredRetention - retention) < 0.0001, onClick = { change("FSRS-6", retention) }, label = { Text("${(retention * 100).roundToInt()}%") })
+            }
+        }
+        Text("目标越高，通常复习越频繁。当前使用通用参数，每次评分更新卡片的记忆状态；尚未训练个人参数。", style = MaterialTheme.typography.bodySmall)
+    } else Text("沿用原六级 SM-2；忘记后10分钟重学。", style = MaterialTheme.typography.bodySmall)
+    Text("切换算法或目标不会立即改动现有到期时间，从下一次评分开始生效。旧复习记录保持原评分含义。", style = MaterialTheme.typography.bodySmall)
 }
 
 /** The first ten fields deliberately retain the 2.1 names and meanings. */
@@ -545,7 +601,14 @@ data class ReviewEvent(
     val algorithmVersion: String = "2.1-compatible",
     val cardContent: String = "",
     val cardAnswer: String = "",
-    val cardTitle: String = ""
+    val cardTitle: String = "",
+    /** quality is a legacy compatibility column; rawRating + ratingScale are authoritative. */
+    val ratingScale: String = "SM2-0-5",
+    val rawRating: Int = quality,
+    val algorithmStateBefore: String? = null,
+    val algorithmStateAfter: String? = null,
+    val requestedRetention: Double? = null,
+    val initialization: String? = null
 )
 
 /** Extension rows, not invented FSRS states. Empty until a real engine writes them. */
@@ -576,8 +639,11 @@ data class StoreData(
     val algorithmStates: List<AlgorithmState> = emptyList(),
     val predictions: List<AlgorithmPrediction> = emptyList(),
     /** Time when complete event recording starts, not an inferred first review. */
-    val historyStartedAt: Long = System.currentTimeMillis()
+    val historyStartedAt: Long = System.currentTimeMillis(),
+    val schedulerSettings: SchedulerSettings = SchedulerSettings()
 )
+
+data class SchedulerSettings(val algorithmId: String = "FSRS-6", val desiredRetention: Double = 0.9)
 
 fun SmElement.scheduleSnapshot() = ScheduleSnapshot(repetitions, intervalDays, easeFactor, nextReviewTime, lastReviewAt)
 
@@ -638,9 +704,20 @@ fun recordReview(
 }
 
 object StoreCodec {
-    const val SCHEMA_VERSION = 22
+    const val SCHEMA_VERSION = 23
     private const val BACKUP_FORMAT = "supermemo-backup"
     private const val BACKUP_VERSION = 1
+
+    /** Called only after decode has validated the source; no data is rewritten by this check. */
+    fun needsMigration(text: String): Boolean = when (val root = parseRoot(text)) {
+        is JSONArray -> true
+        is JSONObject -> root.int("schemaVersion") < SCHEMA_VERSION
+        else -> false
+    }
+
+    internal fun stateObject(text: String): JSONObject = parseRoot(text).let {
+        require(it is JSONObject) { "算法状态必须是 JSON 对象" }; it
+    }
 
     fun decode(text: String, now: Long = System.currentTimeMillis()): StoreData {
         require(now >= 0) { "迁移时间无效" }
@@ -656,6 +733,10 @@ object StoreCodec {
         return JSONObject().apply {
             put("schemaVersion", SCHEMA_VERSION)
             put("historyStartedAt", data.historyStartedAt)
+            put("schedulerSettings", JSONObject().apply {
+                put("algorithmId", data.schedulerSettings.algorithmId)
+                put("desiredRetention", data.schedulerSettings.desiredRetention)
+            })
             put("elements", array(data.elements.map(::elementJson)))
             put("readingStates", array(data.readingStates.map { r -> JSONObject().apply {
                 put("elementId", r.elementId); put("availableAt", r.availableAt)
@@ -667,6 +748,9 @@ object StoreCodec {
                 put("before", snapshotJson(e.before)); put("after", snapshotJson(e.after))
                 put("algorithmId", e.algorithmId); put("algorithmVersion", e.algorithmVersion)
                 put("cardContent", e.cardContent); put("cardAnswer", e.cardAnswer); put("cardTitle", e.cardTitle)
+                put("ratingScale", e.ratingScale); put("rawRating", e.rawRating)
+                nullable("algorithmStateBefore", e.algorithmStateBefore); nullable("algorithmStateAfter", e.algorithmStateAfter)
+                nullable("requestedRetention", e.requestedRetention); nullable("initialization", e.initialization)
             } }))
             put("algorithmStates", array(data.algorithmStates.map { s -> JSONObject().apply {
                 put("cardId", s.cardId); put("algorithmId", s.algorithmId); put("algorithmVersion", s.algorithmVersion)
@@ -761,6 +845,7 @@ object StoreCodec {
                 require(eventsById[eventId]?.cardId == p.cardId) { "算法预测引用了不匹配的复习事件" }
             }
         }
+        validateScheduling(data)
     }
 
     private fun migrateLegacy(array: JSONArray, now: Long): StoreData {
@@ -780,7 +865,8 @@ object StoreCodec {
     }
 
     private fun decodeStore(o: JSONObject): StoreData {
-        require(o.int("schemaVersion") == SCHEMA_VERSION) { "不支持的数据版本，已停止读取和写入" }
+        val schema = o.int("schemaVersion")
+        require(schema == 22 || schema == SCHEMA_VERSION) { "不支持的数据版本，已停止读取和写入" }
         return StoreData(
             elements = objects(o, "elements").map { e -> SmElement(
                 id = e.long("id"), type = e.string("type"), content = e.string("content"),
@@ -797,7 +883,13 @@ object StoreCodec {
                 durationMs = e.nullableLong("durationMs"), elapsedMs = e.nullableLong("elapsedMs"),
                 before = snapshot(e.getJSONObject("before")), after = snapshot(e.getJSONObject("after")),
                 algorithmId = e.string("algorithmId"), algorithmVersion = e.string("algorithmVersion"),
-                cardContent = e.string("cardContent"), cardAnswer = e.string("cardAnswer"), cardTitle = e.string("cardTitle")
+                cardContent = e.string("cardContent"), cardAnswer = e.string("cardAnswer"), cardTitle = e.string("cardTitle"),
+                ratingScale = if (schema == 22) "SM2-0-5" else e.string("ratingScale"),
+                rawRating = if (schema == 22) e.int("quality") else e.int("rawRating"),
+                algorithmStateBefore = if (schema == 22) null else e.nullableString("algorithmStateBefore"),
+                algorithmStateAfter = if (schema == 22) null else e.nullableString("algorithmStateAfter"),
+                requestedRetention = if (schema == 22) null else e.nullableDouble("requestedRetention"),
+                initialization = if (schema == 22) null else e.nullableString("initialization")
             ) },
             algorithmStates = objects(o, "algorithmStates").map { s -> AlgorithmState(
                 s.long("cardId"), s.string("algorithmId"), s.string("algorithmVersion"), s.string("stateJson"), s.nullableLong("updatedAt")
@@ -806,7 +898,10 @@ object StoreCodec {
                 p.string("predictionId"), p.long("cardId"), p.string("algorithmId"), p.string("algorithmVersion"),
                 p.long("predictedAt"), p.nullableString("reviewEventId"), p.nullableDouble("recallProbability"), p.nullableDouble("intervalDays")
             ) },
-            historyStartedAt = o.long("historyStartedAt")
+            historyStartedAt = o.long("historyStartedAt"),
+            schedulerSettings = if (schema == 22) SchedulerSettings() else o.getJSONObject("schedulerSettings").let {
+                SchedulerSettings(it.string("algorithmId"), it.double("desiredRetention"))
+            }
         )
     }
 
@@ -996,8 +1091,8 @@ class SuperMemoRepository internal constructor(
         val text = decodeUtf8(raw)
         val loaded = StoreCodec.decode(text)
         StoreCodec.validate(loaded)
-        if (text.trimStart().startsWith("[")) {
-            // Preserve the exact 2.0/2.1 bytes before changing the on-disk schema.
+        if (StoreCodec.needsMigration(text)) {
+            // Preserve the exact 2.0/2.1/2.2 bytes before changing the on-disk schema.
             writeSafetyBackup(raw, "before-migration")
             writeAtomically(encoded(loaded), raw)
         }
@@ -1195,4 +1290,341 @@ class SuperMemoRepository internal constructor(
             .digest(bytes).joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
 }
-// END OF MainActivity.kt - SuperMemo 2.2
+
+/*
+ * Deterministic Kotlin adaptation of py-fsrs v6.3.2 (FSRS-6):
+ * https://github.com/open-spaced-repetition/py-fsrs/tree/9446cb06605c597a063aeee49f7d188d42e34dc2
+ * Math and the fixed learning/relearning steps follow fsrs/scheduler.py.
+ * Android integration uses epoch milliseconds, immutable values, no fuzzing,
+ * no optimizer and no inferred review logs. The previouslyReviewed cold-start
+ * policy is local to SuperMemo and is not claimed as py-fsrs's new-card policy.
+ *
+ * MIT License
+ * Copyright (c) 2022 Open Spaced Repetition
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+enum class FsrsPhase { LEARNING, REVIEW, RELEARNING }
+
+/** Model estimates from real, prospective FSRS ratings; not reconstructed facts. */
+data class FsrsMemoryState(
+    val stability: Double,
+    val difficulty: Double,
+    val phase: FsrsPhase,
+    val step: Int?,
+    val lastReviewAt: Long
+)
+
+data class FsrsResult(
+    val memory: FsrsMemoryState,
+    val dueAt: Long,
+    /** Whole-day interval for Review; zero while in sub-day learning steps. */
+    val intervalDays: Int,
+    /** Pre-review recall estimate; unknown for an uninitialized model. */
+    val retrievability: Double?
+)
+
+/** FSRS-6 default 21 weights. No network, random seed, or device-time reads. */
+object FsrsEngine {
+    const val VERSION = "6-py6.3.2-9446cb0-app1"
+    const val DAY_MS = 86400000L
+    const val MAX_INTERVAL_DAYS = 36500
+    private const val MIN_STABILITY = 0.001
+    private val weights = doubleArrayOf(
+        0.212, 1.2931, 2.3065, 8.2956, 6.4133, 0.8334, 3.0194,
+        0.001, 1.8722, 0.1666, 0.796, 1.4835, 0.0614, 0.2629,
+        1.6483, 0.6014, 1.8729, 0.5425, 0.0912, 0.0658, 0.1542
+    )
+    private val decay = -weights[20]
+    private val factor = 0.9.pow(1.0 / decay) - 1.0
+    private val learningSteps = longArrayOf(60000L, 600000L)
+    private val relearningSteps = longArrayOf(600000L)
+
+    fun validate(memory: FsrsMemoryState) {
+        require(memory.stability.isFinite() && memory.stability >= MIN_STABILITY) { "FSRS 稳定性无效" }
+        require(memory.difficulty.isFinite() && memory.difficulty in 1.0..10.0) { "FSRS 难度无效" }
+        require(memory.lastReviewAt >= 0) { "FSRS 上次复习时间无效" }
+        if (memory.phase == FsrsPhase.REVIEW) require(memory.step == null) { "复习阶段不应有学习步骤" }
+        else require(memory.step != null && memory.step >= 0) { "FSRS 学习步骤无效" }
+    }
+
+    /**
+     * Ratings: Again=1, Hard=2 (recalled with difficulty), Good=3, Easy=4.
+     * existing memory is never mutated. Preview and submission share this path.
+     * A migrated previously-reviewed card starts from this actual rating, without
+     * manufacturing past S/D or converting ambiguous six-grade SM-2 history.
+     */
+    fun preview(
+        memory: FsrsMemoryState?,
+        rating: Int,
+        now: Long,
+        retention: Double = 0.9,
+        previouslyReviewed: Boolean = false
+    ): FsrsResult {
+        require(rating in 1..4) { "FSRS 评分必须为 1 到 4" }
+        require(now >= 0) { "复习时间无效" }
+        require(retention.isFinite() && retention > 0.0 && retention <= 1.0) { "目标记忆保留率必须在 0 到 1 之间" }
+        memory?.let {
+            validate(it)
+            require(now >= it.lastReviewAt) { "设备时间早于上次复习，请先校正时间" }
+        }
+
+        val elapsedDays = memory?.let { (now - it.lastReviewAt) / DAY_MS }
+        val recall = memory?.let { forgettingCurve(elapsedDays!!.toDouble(), it.stability) }
+        val stability = when {
+            memory == null -> max(weights[rating - 1], MIN_STABILITY)
+            elapsedDays!! < 1L -> shortTermStability(memory.stability, rating)
+            rating == 1 -> forgetStability(memory.difficulty, memory.stability, recall!!)
+            else -> recallStability(memory.difficulty, memory.stability, recall!!, rating)
+        }
+        val difficulty = if (memory == null) initialDifficulty(rating).coerceIn(1.0, 10.0)
+            else nextDifficulty(memory.difficulty, rating)
+        require(stability.isFinite() && stability >= MIN_STABILITY) { "FSRS 计算结果超出有效范围" }
+
+        // Keep this app-specific cold migration policy separate from upstream math.
+        var phase = memory?.phase ?: if (previouslyReviewed) FsrsPhase.REVIEW else FsrsPhase.LEARNING
+        var step = memory?.step ?: if (phase == FsrsPhase.REVIEW) null else 0
+        var days = 0
+        val delayMs: Long
+        if (phase == FsrsPhase.REVIEW) {
+            if (rating == 1) {
+                phase = FsrsPhase.RELEARNING
+                step = 0
+                delayMs = relearningSteps[0]
+            } else {
+                days = nextInterval(stability, retention)
+                delayMs = days * DAY_MS
+            }
+        } else {
+            val steps = if (phase == FsrsPhase.LEARNING) learningSteps else relearningSteps
+            val currentStep = requireNotNull(step)
+            // This branch also handles a state saved with a longer step list.
+            if ((currentStep >= steps.size && rating != 1) || rating == 4 ||
+                (rating == 3 && currentStep + 1 == steps.size)) {
+                phase = FsrsPhase.REVIEW
+                step = null
+                days = nextInterval(stability, retention)
+                delayMs = days * DAY_MS
+            } else when (rating) {
+                1 -> { step = 0; delayMs = steps[0] }
+                2 -> {
+                    delayMs = if (currentStep == 0) {
+                        if (steps.size == 1) steps[0] * 3 / 2 else (steps[0] + steps[1]) / 2
+                    } else steps[currentStep]
+                }
+                3 -> { step = currentStep + 1; delayMs = steps[step] }
+                else -> error("无法处理 FSRS 评分")
+            }
+        }
+        val result = FsrsMemoryState(stability, difficulty, phase, step, now)
+        validate(result)
+        return FsrsResult(result, Math.addExact(now, delayMs), days, recall)
+    }
+
+    fun forgettingCurve(elapsedDays: Double, stability: Double): Double {
+        require(elapsedDays.isFinite() && elapsedDays >= 0.0 && stability.isFinite() && stability >= MIN_STABILITY)
+        return (1.0 + factor * elapsedDays / stability).pow(decay)
+    }
+
+    private fun initialDifficulty(rating: Int) = weights[4] - exp(weights[5] * (rating - 1)) + 1.0
+
+    private fun nextDifficulty(difficulty: Double, rating: Int): Double {
+        val delta = -weights[6] * (rating - 3)
+        val next = difficulty + (10.0 - difficulty) * delta / 9.0
+        // Upstream explicitly uses the UNCLAMPED initial Easy difficulty here.
+        return (weights[7] * initialDifficulty(4) + (1.0 - weights[7]) * next).coerceIn(1.0, 10.0)
+    }
+
+    private fun shortTermStability(stability: Double, rating: Int): Double {
+        var increase = exp(weights[17] * (rating - 3 + weights[18])) * stability.pow(-weights[19])
+        if (rating >= 2) increase = max(increase, 1.0)
+        return max(stability * increase, MIN_STABILITY)
+    }
+
+    private fun forgetStability(difficulty: Double, stability: Double, recall: Double): Double {
+        val longTerm = weights[11] * difficulty.pow(-weights[12]) *
+            ((stability + 1.0).pow(weights[13]) - 1.0) * exp((1.0 - recall) * weights[14])
+        val shortTerm = stability / exp(weights[17] * weights[18])
+        return max(min(longTerm, shortTerm), MIN_STABILITY)
+    }
+
+    private fun recallStability(difficulty: Double, stability: Double, recall: Double, rating: Int): Double {
+        val hardPenalty = if (rating == 2) weights[15] else 1.0
+        val easyBonus = if (rating == 4) weights[16] else 1.0
+        val increase = exp(weights[8]) * (11.0 - difficulty) * stability.pow(-weights[9]) *
+            (exp((1.0 - recall) * weights[10]) - 1.0) * hardPenalty * easyBonus
+        return max(stability * (1.0 + increase), MIN_STABILITY)
+    }
+
+    private fun nextInterval(stability: Double, retention: Double): Int {
+        val raw = stability / factor * (retention.pow(1.0 / decay) - 1.0)
+        require(raw.isFinite() && raw >= 0.0) { "FSRS 复习间隔超出有效范围" }
+        // Python round() and Math.rint() both use ties-to-even, unlike roundToInt.
+        return Math.rint(raw).coerceIn(1.0, MAX_INTERVAL_DAYS.toDouble()).toInt()
+    }
+}
+
+const val FSRS_ENGINE_VERSION = FsrsEngine.VERSION
+
+data class ScheduledPreview(
+    val nextReviewTime: Long,
+    val intervalDays: Int,
+    val algorithmId: String,
+    val algorithmVersion: String,
+    val stateBefore: String? = null,
+    val stateAfter: String? = null,
+    val initialization: String? = null,
+    val recallProbability: Double? = null
+)
+
+fun changeScheduler(data: StoreData, algorithmId: String, retention: Double = 0.9): StoreData =
+    data.copy(schedulerSettings = SchedulerSettings(algorithmId, retention)).also(StoreCodec::validate)
+
+fun encodeFsrsState(state: FsrsMemoryState): String {
+    FsrsEngine.validate(state)
+    return JSONObject().apply {
+        put("stateVersion", 1); put("stability", state.stability); put("difficulty", state.difficulty)
+        put("phase", state.phase.name); put("step", state.step ?: JSONObject.NULL)
+        put("lastReviewAt", state.lastReviewAt)
+    }.toString()
+}
+
+fun decodeFsrsState(text: String): FsrsMemoryState {
+    val json = StoreCodec.stateObject(text)
+    fun integer(name: String): Long = json.get(name).let {
+        require(it is Int || it is Long) { "FSRS $name 必须为整数" }; (it as Number).toLong()
+    }
+    fun number(name: String): Double = json.get(name).let {
+        require(it is Number) { "FSRS $name 必须为数值" }; it.toDouble()
+    }
+    require(integer("stateVersion") == 1L) { "未知 FSRS 状态版本" }
+    require(json.get("phase") is String && json.has("step")) { "FSRS 阶段信息无效" }
+    val step = if (json.get("step") === JSONObject.NULL) null else integer("step").let {
+        require(it in 0L..Int.MAX_VALUE.toLong()) { "FSRS 学习步骤无效" }; it.toInt()
+    }
+    return FsrsMemoryState(number("stability"), number("difficulty"), FsrsPhase.valueOf(json.getString("phase")), step, integer("lastReviewAt"))
+        .also(FsrsEngine::validate)
+}
+
+fun schedulePreview(data: StoreData, cardId: Long, rawRating: Int, at: Long = System.currentTimeMillis()): ScheduledPreview {
+    val card = data.elements.singleOrNull { it.id == cardId && it.type == "ITEM" }
+        ?: throw IllegalArgumentException("复习卡片不存在")
+    if (data.schedulerSettings.algorithmId == "SM-2") {
+        val result = review(card, rawRating, at)
+        return ScheduledPreview(result.nextReviewTime, result.intervalDays, "SM-2", "2.1-compatible")
+    }
+    require(data.schedulerSettings.algorithmId == "FSRS-6") { "不支持的调度算法" }
+    require(at >= 0 && (card.lastReviewAt == null || at >= card.lastReviewAt)) { "设备时间早于上次复习，请校准时间后再评分" }
+    val latestEvent = data.reviewEvents.lastOrNull { it.cardId == cardId }
+    val row = data.algorithmStates.singleOrNull { it.cardId == cardId && it.algorithmId == "FSRS-6" }
+    val reusable = row != null && row.updatedAt == card.lastReviewAt && latestEvent?.algorithmId == "FSRS-6" && latestEvent.reviewedAt == card.lastReviewAt
+    val memory = if (reusable) {
+        require(row!!.algorithmVersion == FSRS_ENGINE_VERSION) { "未知 FSRS 引擎版本，请勿降级覆盖状态" }
+        decodeFsrsState(row.stateJson)
+    } else null
+    val reviewed = card.lastReviewAt != null || card.repetitions > 0 || card.intervalDays > 0 || latestEvent != null
+    val initialization = if (memory != null) null else when {
+        data.reviewEvents.any { it.cardId == cardId && it.algorithmId == "FSRS-6" } -> "algorithm-switch"
+        reviewed -> "legacy-reviewed"
+        else -> "new-card"
+    }
+    val result = FsrsEngine.preview(memory, rawRating, at, data.schedulerSettings.desiredRetention, reviewed)
+    return ScheduledPreview(result.dueAt, result.intervalDays, "FSRS-6", FSRS_ENGINE_VERSION,
+        memory?.let(::encodeFsrsState), encodeFsrsState(result.memory), initialization, result.retrievability)
+}
+
+/** One commit contains the real rating, both memory snapshots, the model state, and its due date. */
+fun recordScheduledReview(data: StoreData, cardId: Long, rawRating: Int, at: Long, durationMs: Long? = null): StoreData {
+    require(durationMs == null || durationMs >= 0) { "复习用时无效" }
+    if (data.schedulerSettings.algorithmId == "SM-2") {
+        // A real SM-2 review invalidates the active FSRS state, but never its historical evidence.
+        val cleared = data.copy(algorithmStates = data.algorithmStates.filterNot { it.cardId == cardId && it.algorithmId == "FSRS-6" })
+        return recordReview(cleared, cardId, rawRating, at, durationMs)
+    }
+    val before = data.elements.single { it.id == cardId && it.type == "ITEM" }
+    val preview = schedulePreview(data, cardId, rawRating, at)
+    val after = before.copy(
+        // These legacy columns keep old exports interpretable; FSRS never uses easeFactor.
+        repetitions = if (rawRating == 1) 0 else Math.addExact(before.repetitions, 1),
+        intervalDays = preview.intervalDays, nextReviewTime = preview.nextReviewTime,
+        lastReviewAt = at, updatedAt = at
+    )
+    val event = ReviewEvent(UUID.randomUUID().toString(), cardId, at, fsrsCompatibilityQuality(rawRating), durationMs,
+        before.lastReviewAt?.let { at - it }, before.scheduleSnapshot(), after.scheduleSnapshot(),
+        "FSRS-6", FSRS_ENGINE_VERSION, before.content, before.answer, before.title,
+        "FSRS-1-4", rawRating, preview.stateBefore, preview.stateAfter, data.schedulerSettings.desiredRetention, preview.initialization)
+    val memory = AlgorithmState(cardId, "FSRS-6", FSRS_ENGINE_VERSION, requireNotNull(preview.stateAfter), at)
+    // A probability is recorded only if there was a real previous FSRS memory state.
+    val prediction = preview.recallProbability?.let {
+        AlgorithmPrediction(UUID.randomUUID().toString(), cardId, "FSRS-6", FSRS_ENGINE_VERSION, at, event.eventId, it, null)
+    }
+    return data.copy(elements = data.elements.map { if (it.id == cardId) after else it },
+        reviewEvents = data.reviewEvents + event,
+        algorithmStates = data.algorithmStates.filterNot { it.cardId == cardId && it.algorithmId == "FSRS-6" } + memory,
+        predictions = if (prediction == null) data.predictions else data.predictions + prediction
+    ).also(StoreCodec::validate)
+}
+
+private fun fsrsCompatibilityQuality(rating: Int): Int {
+    require(rating in 1..4) { "FSRS 评分必须为 1 到 4" }
+    return intArrayOf(0, 3, 4, 5)[rating - 1]
+}
+
+internal fun validateScheduling(data: StoreData) {
+    require(data.schedulerSettings.algorithmId in setOf("SM-2", "FSRS-6")) { "未知调度算法" }
+    require(data.schedulerSettings.desiredRetention.isFinite() && data.schedulerSettings.desiredRetention in 0.7..0.99) { "目标记住率必须为 70% 到 99%" }
+    require(data.algorithmStates.filter { it.algorithmId == "FSRS-6" }.map { it.cardId }.distinct().size == data.algorithmStates.count { it.algorithmId == "FSRS-6" }) { "卡片包含多个 FSRS 状态" }
+    val latestEvents = data.reviewEvents.associateBy { it.cardId }
+    val latestFsrsEvents = data.reviewEvents.filter { it.algorithmId == "FSRS-6" }.associateBy { it.cardId }
+    val currentFsrsStates = data.algorithmStates.filter { it.algorithmId == "FSRS-6" }.associateBy { it.cardId }
+    data.algorithmStates.filter { it.algorithmId == "FSRS-6" }.forEach {
+        require(it.algorithmVersion == FSRS_ENGINE_VERSION) { "未知 FSRS 状态引擎版本" }
+        val memory = decodeFsrsState(it.stateJson)
+        require(memory.lastReviewAt == it.updatedAt) { "FSRS 状态时间不一致" }
+        val recorded = latestFsrsEvents[it.cardId]?.algorithmStateAfter
+        require(recorded != null && decodeFsrsState(recorded) == memory) { "FSRS 当前状态与真实复习事件不一致" }
+    }
+    data.elements.filter { it.type == "ITEM" }.forEach { card ->
+        val event = latestEvents[card.id]
+        if (event?.algorithmId == "FSRS-6") {
+            require(currentFsrsStates[card.id]?.updatedAt == event.reviewedAt && card.scheduleSnapshot() == event.after) { "FSRS 卡片排期与最后复习事件不一致" }
+        }
+    }
+    data.reviewEvents.forEach { event ->
+        when (event.ratingScale) {
+            "SM2-0-5" -> {
+                require(event.rawRating in 0..5 && event.rawRating == event.quality && event.algorithmId == "SM-2") { "旧评分标度不一致" }
+                require(event.algorithmStateBefore == null && event.algorithmStateAfter == null && event.requestedRetention == null && event.initialization == null) { "SM-2 事件不应包含 FSRS 状态" }
+            }
+            "FSRS-1-4" -> {
+                require(event.algorithmId == "FSRS-6" && event.algorithmVersion == FSRS_ENGINE_VERSION && event.quality == fsrsCompatibilityQuality(event.rawRating)) { "FSRS 评分标度不一致" }
+                val retention = event.requestedRetention
+                require(retention != null && retention.isFinite() && retention in 0.7..0.99) { "FSRS 事件缺少有效目标记住率" }
+                val after = decodeFsrsState(requireNotNull(event.algorithmStateAfter) { "FSRS 事件缺少结果状态" })
+                require(after.lastReviewAt == event.reviewedAt) { "FSRS 事件结果时间不一致" }
+                val before = event.algorithmStateBefore?.let(::decodeFsrsState)
+                require(before == null || (before.lastReviewAt == event.before.lastReviewAt && before.lastReviewAt <= event.reviewedAt)) { "FSRS 事件前置状态时间不一致" }
+                require(if (before == null) event.initialization in setOf("new-card", "legacy-reviewed", "algorithm-switch") else event.initialization == null) { "FSRS 初始化来源缺失或不一致" }
+            }
+            else -> throw IllegalArgumentException("不支持的评分标度")
+        }
+    }
+}
+// END OF MainActivity.kt - SuperMemo 2.3 FSRS6
